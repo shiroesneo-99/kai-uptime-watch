@@ -1,0 +1,52 @@
+# Kai ERP uptime watch — runs on GitHub, outside the server, so it still alerts when the server is down.
+# Every ~20 min: each URL gets 3 tries 20 s apart. A failure is not reported yet: a confirm run starts
+# on a fresh runner (other IP) and only a second failure sends the Telegram alert.
+# Secrets: TG_WEBHOOK (Telegram sendMessage URL) · TG_CHAT (chat id).
+name: uptime-watch
+on:
+  schedule:
+    - cron: "*/20 * * * *"
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "1 = confirm run (failure alerts at once)"
+        default: "0"
+permissions:
+  actions: write
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: check endpoints
+        env:
+          TG_WEBHOOK: ${{ secrets.TG_WEBHOOK }}
+          TG_CHAT: ${{ secrets.TG_CHAT }}
+          GH_TOKEN: ${{ github.token }}
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -u
+          # public repos lose scheduled workflows after 60 days without activity — re-enable on every run
+          gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/uptime.yml/enable" >/dev/null 2>&1 || true
+          fails=""
+          for url in "https://app.kaierp.la/api/health" "https://kaierp.la/" "https://app.happyerp.la/api/health"; do
+            ok=0
+            for i in 1 2 3; do
+              code=$(curl -sL --max-redirs 3 -o /dev/null -m 20 -w "%{http_code}" "$url") || true
+              if [ "$code" = "200" ]; then ok=1; break; fi
+              sleep 20
+            done
+            [ "$ok" = "1" ] || fails="$fails $url(${code:-000})"
+          done
+          if [ -z "$fails" ]; then echo "all up"; exit 0; fi
+          ip=$(curl -s -m 10 https://api.ipify.org || echo "?")
+          if [ "${CONFIRM:-0}" != "1" ]; then
+            if gh workflow run uptime.yml -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f confirm=1; then
+              echo "::warning::runner $ip could not reach:${fails} — confirm run started on a new runner (no alert yet)"
+              exit 0
+            fi
+            echo "could not start a confirm run — alerting now"
+          fi
+          MSG=$(printf '%s\n%s' "🚨 Kai ERP ລົ້ມ! (ກວດຈາກ GitHub 2 ເຄື່ອງ — ນອກ VPS)" "ບໍ່ຕອບ:${fails}")
+          curl -s -m 20 -X POST "$TG_WEBHOOK" -d "chat_id=${TG_CHAT}" --data-urlencode "text=${MSG}" >/dev/null
+          echo "DOWN (runner $ip):${fails}"; exit 1
